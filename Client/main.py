@@ -4,13 +4,10 @@ from FileController import *
 from LoginController import *
 import argparse
 import shlex
-import socket
+import requests
 import threading
 import config
-
-listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-listener.bind(("127.0.0.1",10022))
-listener.listen(1)
+import hashlib
 
 def init():
     private_key_pem, public_key_pem = generate_keys()
@@ -21,20 +18,27 @@ def init():
     config.GLOBAL_CONFIG['public_key'] = public_key
     config.GLOBAL_CONFIG['shared_key'] = shared_key
 
-def listen_client(listener_socket):
-    client_listener, addr = listener_socket.accept()
-    while True:
-        data = client_listener.recv(4096)
-        if not data:
-            break
-        action = json.loads(data)['action']
-        if action == 'confirm_share':
-            if not loginStatus:
-                print("Did not login yet. Please login.")
-            else:
-                confirm_pwd = input("Input your password: ")
-                if confirm_pwd == password:
+def check_pending_shares():
+    """Periodically check for pending shares using HTTP request instead of socket listener"""
+    if config.GLOBAL_CONFIG['loginStatus']:
+        try:
+            cipher_username = encrypt_with_public_key(config.GLOBAL_CONFIG['username'], config.GLOBAL_CONFIG['public_key']).hex()
+            pwd = hashlib.sha256(f"{config.GLOBAL_CONFIG['username'] + config.GLOBAL_CONFIG['password']}".encode("utf-8")).hexdigest()
+            
+            response = requests.get(f"{base_url}/files/pending_shares", params={
+                "username": cipher_username,
+                "auth": pwd
+            }).json()
+            
+            if response["status"] == "success" and response.get("pending_shares", False):
+                confirm_pwd = input("You have pending file shares. Input your password to confirm: ")
+                if confirm_pwd == config.GLOBAL_CONFIG['password']:
                     confirm_share()
+        except Exception as e:
+            print(f"Error checking pending shares: {e}")
+    
+    # Schedule next check after 30 seconds
+    threading.Timer(30, check_pending_shares).start()
 
 def save_keys():
     with open("./.env", "w") as f:
@@ -93,7 +97,10 @@ def cmd():
 
     help_parser = subparsers.add_parser("help")
     help_parser.set_defaults(func=help)
-    threading.Thread(target=listen_client, args=(listener,)).start()
+    
+    # Start the background task to check for pending shares
+    threading.Thread(target=check_pending_shares, daemon=True).start()
+    
     while True:
         try:
             if not config.GLOBAL_CONFIG['loginStatus']:
